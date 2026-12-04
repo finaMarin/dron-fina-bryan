@@ -1,0 +1,142 @@
+openapi: 3.0.3
+info:
+  title: Tello Mission Control Hub API
+  version: 1.0.0
+  description: API REST de supervisión para consultar la cola FIFO, el historial de órdenes y la telemetría del dron DJI Tello.
+servers:
+  - url: http://localhost:8080
+    description: Servidor HTTP integrado en el Broker (HTTP plano)
+
+paths:
+  /api/v1/queue:
+    get:
+      summary: Estado actual de la cola de turnos
+      description: Retorna el piloto activo actual y el listado ordenado de usuarios esperando en la cola FIFO.
+      responses:
+        '200':
+          description: Estado de la cola obtenido correctamente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QueueStatus'
+
+  /api/v1/history:
+    get:
+      summary: Historial de órdenes ejecutadas
+      description: Registro cronológico de comandos enviados al dron, marcas de tiempo e identificadores.
+      responses:
+        '200':
+          description: Listado cronológico de órdenes
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/HistoryEntry'
+
+  /api/v1/telemetry:
+    get:
+      summary: Última telemetría del dron
+      description: Última captura de estado recibida por UDP 8890 (batería, altura, temperaturas y velocidad).
+      responses:
+        '200':
+          description: Datos de telemetría más recientes
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TelemetryData'
+
+components:
+  schemas:
+    QueueStatus:
+      type: object
+      required:
+        - activePilot
+        - waitingQueue
+      properties:
+        activePilot:
+          type: object
+          nullable: true
+          description: Usuario que posee actualmente el token UUID de control (null si el dron está libre).
+          properties:
+            username:
+              type: string
+              example: "pilot1"
+            remainingSeconds:
+              type: integer
+              example: 42
+        waitingQueue:
+          type: array
+          description: Lista ordenada de usuarios en espera (FIFO).
+          items:
+            type: string
+          example: ["pilot2", "pilot3"]
+
+    HistoryEntry:
+      type: object
+      required:
+        - id
+        - timestamp
+        - username
+        - command
+      properties:
+        id:
+          type: integer
+          example: 1
+        timestamp:
+          type: string
+          format: date-time
+          example: "2026-12-04T15:20:00Z"
+        username:
+          type: string
+          example: "pilot1"
+        command:
+          type: string
+          example: "takeoff"
+
+    TelemetryData:
+      type: object
+      required:
+        - battery
+        - altitude
+        - temperatures
+        - speed
+      properties:
+        battery:
+          type: integer
+          description: Porcentaje de batería (%)
+          example: 85
+        altitude:
+          type: integer
+          description: Altura respecto al punto de despegue (cm)
+          example: 120
+        temperatures:
+          type: object
+          description: Temperaturas mínima y máxima registradas (°C)
+          required:
+            - low
+            - high
+          properties:
+            low:
+              type: integer
+              example: 41
+            high:
+              type: integer
+              example: 44
+        speed:
+          type: object
+          description: Velocidad en los ejes X, Y, Z (cm/s)
+          required:
+            - x
+            - y
+            - z
+          properties:
+            x:
+              type: integer
+              example: 0
+            y:
+              integer
+              example: 10
+            z:
+              type: integer
+              example: 0
