@@ -1,0 +1,3 @@
+# Local credential store; intentionally contains no seeded accounts.
+# One record per user: username:saltHex:hashSha256Hex
+# Generate each salt/hash with PasswordHasher and add the resulting line locally.
