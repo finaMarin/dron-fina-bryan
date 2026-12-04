@@ -249,7 +249,7 @@ La comunicación sobre `SSLSocket` utiliza tramas de texto plano delimitadas por
 
 ### 4.1. Gestión de Procesos y Auto-detección (RA1)
 * **Detección de hardware:** Al arrancar, el Broker envía el comando `command` por UDP `8889` a `192.168.10.1` con un `soTimeout` de `1500 ms`. Si recibe `ok`, opera en *Modo Real*. Si salta `SocketTimeoutException`, inicia el simulador local en *Modo Simulación*.
-* **Prevención de procesos zombi y bloqueos:** El simulador se invoca mediante `ProcessBuilder` redirigiendo su `inputStream` y `errorStream` a una corrutina dedicada que drena el búfer de salida estándar (`stdout`), evitando que el proceso hijo se bloquee por llenado del búfer del sistema operativo. Además, se registra un `Runtime.getRuntime().addShutdownHook(...)` que invoca `process.destroy()` y `process.waitFor()` para garantizar que ningún proceso hijo quede huérfano al cerrar el servidor.
+* **Prevención de procesos zombi y bloqueos:** `SimulatorManager` inicia el simulador mediante `ProcessBuilder` y drena `stdout` y `stderr` simultáneamente en hilos dedicados para evitar que se llenen los búferes del proceso hijo. Un `Runtime.getRuntime().addShutdownHook(...)` detiene el proceso, espera su finalización y fuerza su cierre si excede el tiempo límite.
 
 ### 4.2. Concurrencia y Sincronización (RA2)
 * **Exclusión mutua con `Mutex`:** La cola FIFO de clientes y la asignación del piloto activo son recursos compartidos consultados y modificados simultáneamente por las corrutines de sesión TCP, el *watchdog* y el servidor HTTP. El uso de `kotlinx.coroutines.sync.Mutex` garantiza operaciones atómicas (`mutex.withLock { ... }`) sin bloquear hilos del sistema operativo (a diferencia de `synchronized`).
@@ -268,7 +268,6 @@ La comunicación sobre `SSLSocket` utiliza tramas de texto plano delimitadas por
 ### 5.1. Requisitos Previos
 * **JDK 17 o superior** instalado y configurado en el `PATH`.
 * **Gradle** (incluido mediante el wrapper `./gradlew` en el repositorio).
-* **Python 3** (en caso de ejecutar el script del simulador UDP del Tello).
 
 ### 5.2. Preparación del Entorno (Certificado TLS y Usuarios)
 
@@ -298,7 +297,7 @@ La comunicación sobre `SSLSocket` utiliza tramas de texto plano delimitadas por
    ```bash
    ./gradlew runBroker
    ```
-   *Si no hay un Tello físico conectado a `192.168.10.1`, la consola mostrará: `[INFO] Dron real no detectado. Iniciando simulador UDP en Modo Simulación...`*
+   *Si no hay un Tello físico conectado a `192.168.10.1`, `HardwareDetector` devuelve el modo simulación y el Broker puede iniciar `TelloSimulator` mediante `SimulatorManager`. El simulador Kotlin escucha UDP `8889` y envía telemetría a UDP `8890`.*
 
 2. **Arrancar Clientes (en terminales separadas):**
    ```bash
