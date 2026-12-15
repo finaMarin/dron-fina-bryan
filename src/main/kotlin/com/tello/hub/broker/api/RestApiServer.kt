@@ -7,16 +7,18 @@ import com.tello.hub.shared.QueueStatus
 import com.tello.hub.shared.TelemetryData
 import com.tello.hub.shared.TelemetryProvider
 import com.tello.hub.shared.TurnController
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
+import java.util.logging.Level
+import java.util.logging.Logger
 
 class RestApiServer(
     private val turnController: TurnController,
     private val telemetryProvider: TelemetryProvider,
     private val port: Int = 8080
 ) {
+    private val logger = Logger.getLogger(RestApiServer::class.java.name)
     private var httpServer: HttpServer? = null
 
     @Synchronized
@@ -38,38 +40,19 @@ class RestApiServer(
     }
 
     private fun handleRequest(exchange: HttpExchange) {
-        val response = when (exchange.requestURI.path) {
-            "/api/v1/queue" -> {
-                if (exchange.requestMethod != "GET") {
-                    HttpResponse(405, """{"error":"Method not allowed"}""")
-                } else {
-                    val status = runBlocking(Dispatchers.IO) {
-                        turnController.getQueueStatus()
-                    }
-                    HttpResponse(200, status.toJson())
-                }
+        val path = exchange.requestURI.path
+        val response = when {
+            path !in ROUTES -> HttpResponse(404, """{"error":"Not found"}""")
+            exchange.requestMethod != "GET" -> {
+                exchange.responseHeaders.set("Allow", "GET")
+                HttpResponse(405, """{"error":"Method not allowed"}""")
             }
-
-            "/api/v1/history" -> {
-                if (exchange.requestMethod != "GET") {
-                    HttpResponse(405, """{"error":"Method not allowed"}""")
-                } else {
-                    val history = runBlocking(Dispatchers.IO) {
-                        turnController.getHistory()
-                    }
-                    HttpResponse(200, history.toJson())
-                }
+            else -> try {
+                HttpResponse(200, bodyFor(path))
+            } catch (exception: Exception) {
+                logger.log(Level.WARNING, "Error answering $path", exception)
+                HttpResponse(500, """{"error":"Internal server error"}""")
             }
-
-            "/api/v1/telemetry" -> {
-                if (exchange.requestMethod != "GET") {
-                    HttpResponse(405, """{"error":"Method not allowed"}""")
-                } else {
-                    HttpResponse(200, telemetryProvider.getLatestTelemetry().toJson())
-                }
-            }
-
-            else -> HttpResponse(404, """{"error":"Not found"}""")
         }
 
         val responseBytes = response.body.toByteArray(StandardCharsets.UTF_8)
@@ -78,6 +61,12 @@ class RestApiServer(
         exchange.responseBody.use { output ->
             output.write(responseBytes)
         }
+    }
+
+    private fun bodyFor(path: String): String = when (path) {
+        "/api/v1/queue" -> runBlocking { turnController.getQueueStatus() }.toJson()
+        "/api/v1/history" -> runBlocking { turnController.getHistory() }.toJson()
+        else -> telemetryProvider.getLatestTelemetry().toJson()
     }
 
     private fun QueueStatus.toJson(): String = buildString {
@@ -105,7 +94,8 @@ class RestApiServer(
 
     private fun List<HistoryEntry>.toJson(): String = buildString {
         append('[')
-        forEachIndexed { index, entry ->
+        // Sin this@toJson el forEachIndexed recorre el StringBuilder, no la lista
+        this@toJson.forEachIndexed { index, entry ->
             if (index > 0) {
                 append(',')
             }
@@ -168,5 +158,6 @@ class RestApiServer(
 
     private companion object {
         const val JSON_CONTENT_TYPE = "application/json; charset=utf-8"
+        val ROUTES = setOf("/api/v1/queue", "/api/v1/history", "/api/v1/telemetry")
     }
 }
