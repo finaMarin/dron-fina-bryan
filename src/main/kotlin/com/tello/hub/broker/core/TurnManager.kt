@@ -6,25 +6,30 @@ import com.tello.hub.shared.DroneGateway
 import com.tello.hub.shared.HistoryEntry
 import com.tello.hub.shared.QueueStatus
 import com.tello.hub.shared.TurnController
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.time.Instant
 import java.util.ArrayDeque
 import java.util.UUID
+import java.util.logging.Level
+import java.util.logging.Logger
 
 class TurnManager(
     private val droneGateway: DroneGateway,
-    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+    private val turnSeconds: Int = TURN_SECONDS
 ) : TurnController {
+    private val logger = Logger.getLogger(TurnManager::class.java.name)
     private val mutex = Mutex()
-    private val waitingQueue = ArrayDeque<ClientRequest>()
+    private val waitingQueue = ArrayDeque<Pilot>()
     private val history = mutableListOf<HistoryEntry>()
-    private val watchdog = Watchdog(scope) { reason ->
-        revokeTurn(reason, stopWatchdog = false)
-    }
+    private val watchdog = Watchdog(scope, turnSeconds)
 
     private var activeTurn: ActiveTurn? = null
     private var nextHistoryId = 1
@@ -35,28 +40,15 @@ class TurnManager(
         onQueuePositionChanged: suspend (position: Int) -> Unit,
         onTurnRevoked: suspend (reason: String) -> Unit
     ) {
-        val request = ClientRequest(
-            username = username,
-            onTurnGranted = onTurnGranted,
-            onQueuePositionChanged = onQueuePositionChanged,
-            onTurnRevoked = onTurnRevoked
-        )
-        val outcome = mutex.withLock {
+        val pilot = Pilot(username, onTurnGranted, onQueuePositionChanged, onTurnRevoked)
+        mutex.withLock {
             if (activeTurn == null) {
-                val grant = request.toActiveTurn()
-                activeTurn = grant
-                watchdog.start()
-                EnqueueOutcome(grant, null)
+                grantLocked(pilot)
             } else {
-                waitingQueue.addLast(request)
-                EnqueueOutcome(null, waitingQueue.size)
+                waitingQueue.addLast(pilot)
+                val position = waitingQueue.size
+                pilot.notify { onQueuePositionChanged(position) }
             }
-        }
-
-        if (outcome.grant != null) {
-            outcome.grant.request.onTurnGranted(outcome.grant.token, TURN_TIMEOUT_SECONDS)
-        } else {
-            request.onQueuePositionChanged(checkNotNull(outcome.position))
         }
     }
 
@@ -65,155 +57,143 @@ class TurnManager(
         token: String,
         command: String
     ): CommandResult = mutex.withLock {
-        val currentTurn = activeTurn
-        if (currentTurn == null || currentTurn.username != username || currentTurn.token != token ||
-            currentTurn.disconnecting
-        ) {
+        // El mutex se mantiene durante el envío para que ninguna orden llegue
+        // al dron después de que el turno haya sido revocado.
+        val turn = activeTurn
+        if (turn == null || turn.pilot.username != username || turn.token != token) {
             return@withLock CommandResult(false, "No active turn for this username and token")
         }
 
         val result = droneGateway.sendCommand(command)
-        history.add(
-            HistoryEntry(
-                id = nextHistoryId++,
-                timestamp = Instant.now().toString(),
-                username = username,
-                command = command
-            )
-        )
+        history.add(HistoryEntry(nextHistoryId++, Instant.now().toString(), username, command))
         result
     }
 
-    override suspend fun releaseTurn(username: String, token: String): Boolean =
-        revokeTurn("RELEASED", username, token)
-
-    override suspend fun onClientDisconnected(username: String) {
-        var disconnectedTurn: ActiveTurn? = null
-        val changedPositions = mutex.withLock {
-            val iterator = waitingQueue.iterator()
-            while (iterator.hasNext()) {
-                if (iterator.next().username == username) {
-                    iterator.remove()
-                }
-            }
-
-            activeTurn?.takeIf { it.username == username }?.let {
-                it.disconnecting = true
-                disconnectedTurn = it
-            }
-            queuePositionUpdatesLocked()
+    override suspend fun releaseTurn(username: String, token: String): Boolean = mutex.withLock {
+        val turn = activeTurn
+        if (turn == null || turn.pilot.username != username || turn.token != token) {
+            return@withLock false
         }
-        notifyPositionChanges(changedPositions)
+        endTurnLocked("RELEASED", land = false, requeue = true)
+        true
+    }
 
-        disconnectedTurn?.let { turn ->
-            watchdog.onPilotDisconnected(
-                username = username,
-                isActivePilot = true,
-                droneGateway = droneGateway
-            ) {
-                revokeTurn(
-                    reason = "DISCONNECTED",
-                    expectedUsername = turn.username,
-                    expectedToken = turn.token
-                )
-            }
+    override suspend fun onClientDisconnected(username: String) = mutex.withLock {
+        waitingQueue.filter { it.username == username }.forEach { pilot ->
+            pilot.close()
+            waitingQueue.remove(pilot)
+        }
+        if (activeTurn?.pilot?.username == username) {
+            endTurnLocked("DISCONNECTED", land = true, requeue = false)
+        } else {
+            notifyPositionsLocked()
         }
     }
 
     override suspend fun getQueueStatus(): QueueStatus = mutex.withLock {
         QueueStatus(
-            activePilot = activeTurn?.let {
-                ActivePilotInfo(it.username, watchdog.getRemainingSeconds())
-            },
+            activePilot = activeTurn?.let { ActivePilotInfo(it.pilot.username, watchdog.remainingSeconds()) },
             waitingQueue = waitingQueue.map { it.username }
         )
     }
 
-    override suspend fun getHistory(): List<HistoryEntry> = mutex.withLock {
-        history.toList()
-    }
+    override suspend fun getHistory(): List<HistoryEntry> = mutex.withLock { history.toList() }
 
-    private suspend fun revokeTurn(
-        reason: String,
-        expectedUsername: String? = null,
-        expectedToken: String? = null,
-        stopWatchdog: Boolean = true
-    ): Boolean {
-        val transition = mutex.withLock {
-            val previousTurn = activeTurn ?: return@withLock null
-            if ((expectedUsername != null && previousTurn.username != expectedUsername) ||
-                (expectedToken != null && previousTurn.token != expectedToken)
-            ) {
-                return@withLock null
-            }
-
-            activeTurn = null
-            if (stopWatchdog) {
-                watchdog.stop()
-            }
-            val nextTurn = promoteNextLocked()
-            TurnTransition(previousTurn, nextTurn, queuePositionUpdatesLocked())
-        } ?: return false
-
-        transition.revoked.request.onTurnRevoked(reason)
-        transition.granted?.request?.onTurnGranted(
-            transition.granted.token,
-            TURN_TIMEOUT_SECONDS
-        )
-        notifyPositionChanges(transition.positionUpdates)
-        return true
-    }
-
-    private fun promoteNextLocked(): ActiveTurn? {
-        val nextRequest = waitingQueue.pollFirst() ?: return null
-        val nextTurn = nextRequest.toActiveTurn()
-        activeTurn = nextTurn
-        watchdog.start()
-        return nextTurn
-    }
-
-    private fun queuePositionUpdatesLocked(): List<PositionUpdate> =
-        waitingQueue.mapIndexed { index, request ->
-            PositionUpdate(request, index + 1)
-        }
-
-    private suspend fun notifyPositionChanges(updates: List<PositionUpdate>) {
-        for ((request, position) in updates) {
-            request.onQueuePositionChanged(position)
+    private suspend fun onTurnExpired(token: String) = mutex.withLock {
+        if (activeTurn?.token == token) {
+            endTurnLocked("TIMEOUT", land = true, requeue = true)
         }
     }
 
-    private fun ClientRequest.toActiveTurn() = ActiveTurn(
-        username = username,
-        token = UUID.randomUUID().toString(),
-        request = this
-    )
+    private fun grantLocked(pilot: Pilot) {
+        val token = UUID.randomUUID().toString()
+        activeTurn = ActiveTurn(pilot, token)
+        watchdog.start { onTurnExpired(token) }
+        pilot.notify { onTurnGranted(token, turnSeconds) }
+    }
 
-    private data class ClientRequest(
+    /**
+     * Cierra el turno actual y se lo pasa al primero de la cola. Si el piloto
+     * sigue conectado vuelve al final de la cola para poder pilotar otra vez.
+     */
+    private suspend fun endTurnLocked(reason: String, land: Boolean, requeue: Boolean) {
+        val turn = activeTurn ?: return
+        activeTurn = null
+        watchdog.stop()
+
+        if (land) {
+            landSafely(reason)
+        }
+
+        turn.pilot.notify { onTurnRevoked(reason) }
+        if (requeue) {
+            waitingQueue.addLast(turn.pilot)
+        } else {
+            turn.pilot.close()
+        }
+
+        waitingQueue.pollFirst()?.let { grantLocked(it) }
+        notifyPositionsLocked()
+    }
+
+    private suspend fun landSafely(reason: String) {
+        try {
+            val result = droneGateway.sendCommand("land")
+            if (!result.success) {
+                logger.warning("Emergency land after $reason answered: ${result.message}")
+            }
+        } catch (exception: CancellationException) {
+            throw exception
+        } catch (exception: Exception) {
+            logger.log(Level.WARNING, "Could not send emergency land after $reason", exception)
+        }
+    }
+
+    private fun notifyPositionsLocked() {
+        waitingQueue.forEachIndexed { index, pilot ->
+            pilot.notify { onQueuePositionChanged(index + 1) }
+        }
+    }
+
+    private class ActiveTurn(val pilot: Pilot, val token: String)
+
+    /**
+     * Cada piloto tiene su propia cola de avisos. Se encolan dentro del mutex
+     * y se entregan en orden, así un QUEUE_POS antiguo nunca llega después
+     * de un TURN_GRANTED.
+     */
+    private inner class Pilot(
         val username: String,
         val onTurnGranted: suspend (token: String, timeoutSec: Int) -> Unit,
         val onQueuePositionChanged: suspend (position: Int) -> Unit,
         val onTurnRevoked: suspend (reason: String) -> Unit
-    )
+    ) {
+        private val events = Channel<suspend Pilot.() -> Unit>(Channel.UNLIMITED)
 
-    private data class ActiveTurn(
-        val username: String,
-        val token: String,
-        val request: ClientRequest,
-        var disconnecting: Boolean = false
-    )
+        init {
+            scope.launch {
+                for (event in events) {
+                    try {
+                        event()
+                    } catch (exception: CancellationException) {
+                        throw exception
+                    } catch (exception: Exception) {
+                        logger.log(Level.WARNING, "Could not notify $username", exception)
+                    }
+                }
+            }
+        }
 
-    private data class PositionUpdate(val request: ClientRequest, val position: Int)
+        fun notify(event: suspend Pilot.() -> Unit) {
+            events.trySend(event)
+        }
 
-    private data class EnqueueOutcome(val grant: ActiveTurn?, val position: Int?)
-
-    private data class TurnTransition(
-        val revoked: ActiveTurn,
-        val granted: ActiveTurn?,
-        val positionUpdates: List<PositionUpdate>
-    )
+        fun close() {
+            events.close()
+        }
+    }
 
     private companion object {
-        const val TURN_TIMEOUT_SECONDS = 60
+        const val TURN_SECONDS = 60
     }
 }
