@@ -1,263 +1,252 @@
 package com.tello.hub.client
 
+import com.tello.hub.broker.security.SslContextFactory
+import com.tello.hub.shared.parseFields
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import java.io.BufferedReader
 import java.io.IOException
-import java.io.InputStreamReader
-import java.io.OutputStreamWriter
 import java.io.PrintWriter
 import java.nio.charset.StandardCharsets
-import java.security.GeneralSecurityException
-import java.security.KeyStore
-import java.security.cert.CertificateException
-import java.security.cert.X509Certificate
 import java.util.concurrent.atomic.AtomicReference
-import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
-import javax.net.ssl.TrustManager
-import javax.net.ssl.TrustManagerFactory
-import javax.net.ssl.X509TrustManager
 
 fun main(args: Array<String>) = runBlocking {
     val host = args.getOrNull(0) ?: DEFAULT_HOST
-    val port = args.getOrNull(1)?.toIntOrNull() ?: if (args.size < 2) {
-        DEFAULT_PORT
-    } else {
-        throw IllegalArgumentException("El puerto debe ser un número entre 1 y 65535")
-    }
-    require(port in 1..65535) { "El puerto debe estar entre 1 y 65535" }
-    require(args.size <= 2) { "Uso: ClientMainKt [host] [port]" }
+    val port = args.getOrNull(1)?.let { value ->
+        value.toIntOrNull()?.takeIf { it in 1..65535 } ?: error("Puerto no válido: $value")
+    } ?: DEFAULT_PORT
 
-    connectAndRun(host, port)
+    // Usa el truststore de TELLO_TRUSTSTORE_PATH (o el keystore del broker en local)
+    // y comprueba el nombre del host, así que no vale cualquier certificado.
+    val socket = try {
+        SslContextFactory().createClientSocket(host, port)
+    } catch (exception: Exception) {
+        println("No se ha podido conectar con $host:$port: ${exception.message}")
+        return@runBlocking
+    }
+
+    socket.use { TelloClient(it).run() }
 }
 
-private suspend fun connectAndRun(host: String, port: Int) {
-    val sslContext = createDevelopmentSslContext()
-    val socket = sslContext.socketFactory.createSocket(host, port) as SSLSocket
-    socket.sslParameters = socket.sslParameters.apply {
-        endpointIdentificationAlgorithm = "HTTPS"
+private class TelloClient(private val socket: SSLSocket) {
+    private val reader = socket.inputStream.bufferedReader(StandardCharsets.UTF_8)
+    private val writer = PrintWriter(socket.outputStream.writer(StandardCharsets.UTF_8), true)
+    private val token = AtomicReference<String?>(null)
+    private val telemetry = AtomicReference<Map<String, String>>(emptyMap())
+
+    @Volatile
+    private var lowBatteryWarned = false
+
+    suspend fun run() {
+        if (!login()) return
+
+        println("Escribe 'ayuda' para ver las órdenes.")
+        coroutineScope {
+            val receiver = launch(Dispatchers.IO) { receiveMessages(reader) }
+            try {
+                while (receiver.isActive) {
+                    prompt()
+                    val input = withContext(Dispatchers.IO) { readlnOrNull() }?.trim() ?: break
+                    if (!receiver.isActive) break
+                    if (!handleInput(input)) break
+                }
+            } finally {
+                socket.close()
+                receiver.cancelAndJoin()
+            }
+        }
+        println("Conexión cerrada.")
     }
 
-    socket.use { sslSocket ->
-        sslSocket.startHandshake()
-        val reader = BufferedReader(
-            InputStreamReader(sslSocket.inputStream, StandardCharsets.UTF_8)
-        )
-        val writer = PrintWriter(
-            OutputStreamWriter(sslSocket.outputStream, StandardCharsets.UTF_8),
-            true
-        )
-
+    private suspend fun login(): Boolean {
         print("Usuario: ")
-        val username = readLine() ?: return
+        val username = readlnOrNull()?.trim() ?: return false
         val password = readPassword()
         writer.println("AUTH:user=$username;pass=$password")
 
-        val authResponse = reader.readLine()
-        if (authResponse == null) {
-            println("El servidor cerró la conexión durante la autenticación.")
-            return
-        }
-        if (authResponse.startsWith("AUTH_ERR")) {
-            println("Autenticación rechazada: $authResponse")
-            return
-        }
-        if (!authResponse.startsWith("AUTH_OK")) {
-            println("Respuesta de autenticación inesperada: $authResponse")
-            return
-        }
-
-        println("Autenticado como $username. Inicias en Modo Observador.")
-        val token = AtomicReference<String?>(null)
-
-        coroutineScope {
-            val receiverJob = launch(Dispatchers.IO) {
-                receiveMessages(reader, sslSocket, token)
+        val response = withContext(Dispatchers.IO) { reader.readLine() }
+        return when {
+            response == null -> {
+                println("El servidor ha cerrado la conexión.")
+                false
             }
-            try {
-                while (receiverJob.isActive) {
-                    print("> ")
-                    val input = readLine()?.trim() ?: break
-                    when {
-                        input == "exit" -> break
-                        input == "release" -> {
-                            val currentToken = token.get()
-                            if (currentToken == null) {
-                                println("No tienes un turno activo que liberar.")
-                            } else {
-                                writer.println("RELEASE;TOKEN:$currentToken")
-                            }
-                        }
-
-                        input in FLIGHT_COMMANDS -> {
-                            val currentToken = token.get()
-                            if (currentToken == null) {
-                                println("Modo Observador: no puedes enviar órdenes de vuelo.")
-                            } else {
-                                writer.println("COMMAND:$input;TOKEN:$currentToken")
-                            }
-                        }
-
-                        input.isNotEmpty() -> println(
-                            "Orden no reconocida. Usa una orden de vuelo, release o exit."
-                        )
-                    }
-                }
-            } finally {
-                sslSocket.close()
-                receiverJob.cancelAndJoin()
+            response == "AUTH_OK" -> {
+                println("Conectado como $username. Empiezas como observador.")
+                true
+            }
+            response.startsWith("AUTH_ERR:") -> {
+                println("No se ha podido iniciar sesión: ${authError(response.substringAfter(':'))}")
+                false
+            }
+            else -> {
+                println("Respuesta inesperada del servidor: $response")
+                false
             }
         }
     }
-}
 
-private suspend fun receiveMessages(
-    reader: BufferedReader,
-    socket: SSLSocket,
-    token: AtomicReference<String?>
-) {
-    try {
-        while (currentCoroutineContext().isActive) {
+    /** Devuelve false cuando el usuario quiere salir. */
+    private fun handleInput(input: String): Boolean {
+        when (input.lowercase()) {
+            "" -> Unit
+            "salir", "exit" -> return false
+            "ayuda", "help" -> printHelp()
+            "estado", "status" -> printStatus()
+            "liberar", "release" -> {
+                val current = token.get()
+                if (current == null) println("No tienes el turno.") else writer.println("RELEASE;TOKEN:$current")
+            }
+            else -> sendFlightCommand(input.lowercase())
+        }
+        return true
+    }
+
+    private fun sendFlightCommand(command: String) {
+        if (!COMMAND_PATTERN.matches(command)) {
+            println("Orden no reconocida. Escribe 'ayuda' para ver la lista.")
+            return
+        }
+        val current = token.get()
+        if (current == null) {
+            println("Eres observador: espera a que te toque el turno.")
+            return
+        }
+        writer.println("COMMAND:$command;TOKEN:$current")
+    }
+
+    private fun receiveMessages(reader: BufferedReader) {
+        while (true) {
             val line = try {
                 reader.readLine()
-            } catch (exception: IOException) {
-                if (socket.isClosed) {
-                    return
-                }
-                throw exception
-            } ?: return
+            } catch (_: IOException) {
+                null
+            } ?: break
 
             when {
-                line.startsWith("TELEMETRY:") -> printTelemetrySummary(line.substringAfter(':'))
+                line.startsWith("TELEMETRY:") -> onTelemetry(line.substringAfter(':'))
                 line.startsWith("QUEUE_POS:") -> {
                     token.set(null)
-                    println("Modo Observador. Posición en cola: ${line.substringAfter(':')}")
+                    notice("Estás en la cola, posición ${line.substringAfter(':')}.")
                 }
-
-                line.startsWith("TURN_GRANTED;") -> {
-                    val fields = line.substringAfter(';')
-                        .split(';')
-                        .mapNotNull { field ->
-                            val separator = field.indexOf(':')
-                            if (separator <= 0) {
-                                null
-                            } else {
-                                field.substring(0, separator) to field.substring(separator + 1)
-                            }
-                        }
-                        .toMap()
-                    val grantedToken = fields["TOKEN"]
-                    val timeout = fields["TIMEOUT"]
-                    if (grantedToken != null) {
-                        token.set(grantedToken)
-                        println("Turno concedido: Modo Piloto Activo por ${timeout ?: "?"} segundos.")
-                    } else {
-                        println("Respuesta TURN_GRANTED inválida: falta el token.")
-                    }
-                }
-
+                line.startsWith("TURN_GRANTED;") -> onTurnGranted(line)
                 line.startsWith("TURN_REVOKED:") -> {
                     token.set(null)
-                    println("Turno revocado. Modo Observador: ${line.substringAfter(':')}")
+                    notice("Has perdido el turno: ${revokeReason(line.substringAfter(':'))}.")
                 }
-
-                line.startsWith("CMD_OK:") -> println("Orden completada: ${line.substringAfter(':')}")
-                line.startsWith("CMD_ERR:") -> println("Error en la orden: ${line.substringAfter(':')}")
-                else -> println("Mensaje del servidor: $line")
+                line.startsWith("CMD_OK:") -> notice("Dron: ${line.substringAfter(':')}")
+                line.startsWith("CMD_ERR:") -> notice("La orden ha fallado: ${commandError(line.substringAfter(':'))}")
+                line == "RELEASE_OK" -> Unit
+                line.startsWith("RELEASE_ERR:") -> notice("No se ha podido liberar el turno.")
+                line.startsWith("ERROR:") -> notice("El servidor no ha entendido el mensaje.")
+                else -> notice("Servidor: $line")
             }
         }
-    }
-}
-
-private fun printTelemetrySummary(frame: String) {
-    val values = frame.split(';')
-        .mapNotNull { field ->
-            val separator = field.indexOf(':')
-            if (separator <= 0) {
-                null
-            } else {
-                field.substring(0, separator) to field.substring(separator + 1)
-            }
+        if (!socket.isClosed) {
+            notice("Se ha perdido la conexión con el servidor. Pulsa Enter para salir.")
         }
-        .toMap()
-    val battery = values["bat"]?.toIntOrNull() ?: 0
-    val altitude = values["h"]?.toIntOrNull() ?: 0
-    println("Telemetría: batería $battery%, altura ${altitude}cm")
-}
-
-private fun readPassword(): String {
-    val console = System.console()
-    if (console != null) {
-        return String(console.readPassword("Contraseña: "))
     }
 
-    print("Contraseña: ")
-    return readLine() ?: ""
-}
-
-private fun createDevelopmentSslContext(): SSLContext {
-    val trustManagerFactory = TrustManagerFactory.getInstance(
-        TrustManagerFactory.getDefaultAlgorithm()
-    )
-    trustManagerFactory.init(null as KeyStore?)
-    val systemTrustManager = trustManagerFactory.trustManagers
-        .filterIsInstance<X509TrustManager>()
-        .firstOrNull()
-        ?: error("No se encontró un X509TrustManager del sistema")
-
-    val developmentTrustManager = object : X509TrustManager {
-        override fun checkClientTrusted(chain: Array<out X509Certificate>, authType: String) {
-            systemTrustManager.checkClientTrusted(chain, authType)
+    private fun onTurnGranted(line: String) {
+        val fields = parseFields(line.substringAfter(';'))
+        val granted = fields["TOKEN"]
+        if (granted == null) {
+            notice("El servidor ha concedido el turno sin token.")
+            return
         }
-
-        override fun checkServerTrusted(chain: Array<out X509Certificate>, authType: String) {
-            try {
-                systemTrustManager.checkServerTrusted(chain, authType)
-            } catch (untrustedException: CertificateException) {
-                val certificate = chain.singleOrNull()
-                    ?: throw untrustedException
-                if (certificate.subjectX500Principal != certificate.issuerX500Principal) {
-                    throw untrustedException
-                }
-                try {
-                    certificate.checkValidity()
-                    certificate.verify(certificate.publicKey)
-                } catch (invalidCertificate: CertificateException) {
-                    untrustedException.addSuppressed(invalidCertificate)
-                    throw untrustedException
-                } catch (invalidSignature: GeneralSecurityException) {
-                    untrustedException.addSuppressed(invalidSignature)
-                    throw untrustedException
-                }
-            }
-        }
-
-        override fun getAcceptedIssuers(): Array<X509Certificate> =
-            systemTrustManager.acceptedIssuers
+        token.set(granted)
+        notice("¡Te toca! Tienes ${fields["TIMEOUT"] ?: "?"} s para pilotar.")
     }
 
-    return SSLContext.getInstance("TLS").apply {
-        init(null, arrayOf<TrustManager>(developmentTrustManager), null)
+    private fun onTelemetry(frame: String) {
+        val values = parseFields(frame)
+        telemetry.set(values)
+
+        val battery = values["bat"]?.toIntOrNull() ?: return
+        if (battery < LOW_BATTERY && !lowBatteryWarned) {
+            lowBatteryWarned = true
+            notice("Batería baja: $battery %")
+        } else if (battery >= LOW_BATTERY) {
+            lowBatteryWarned = false
+        }
+    }
+
+    private fun printStatus() {
+        val values = telemetry.get()
+        val role = if (token.get() != null) "piloto" else "observador"
+        if (values.isEmpty()) {
+            println("Rol: $role. Todavía no ha llegado telemetría.")
+            return
+        }
+        fun v(key: String) = values[key] ?: "?"
+        println("Rol: $role")
+        println("Batería: ${v("bat")} %   Altura: ${v("h")} cm")
+        println("Temperatura: ${v("templ")}-${v("temph")} °C")
+        println("Velocidad x/y/z: ${v("vgx")}/${v("vgy")}/${v("vgz")} cm/s")
+    }
+
+    private fun printHelp() {
+        println(
+            """
+            Órdenes de vuelo (solo con el turno):
+              takeoff, land, stop
+              up/down/left/right/forward/back <20-500>   (cm)
+              cw/ccw <1-360>                             (grados)
+            Otras:
+              estado    telemetría actual
+              liberar   deja el turno al siguiente
+              salir
+            """.trimIndent()
+        )
+    }
+
+    // Los mensajes del servidor llegan mientras el usuario escribe
+    private fun notice(message: String) {
+        println("\r$message")
+        prompt()
+    }
+
+    private fun prompt() {
+        print("> ")
+        System.out.flush()
+    }
+
+    private fun readPassword(): String {
+        val console = System.console()
+        if (console != null) return String(console.readPassword("Contraseña: "))
+        print("Contraseña: ")
+        return readlnOrNull() ?: ""
+    }
+
+    private fun authError(reason: String) = when (reason) {
+        "INVALID_CREDENTIALS" -> "usuario o contraseña incorrectos"
+        "SESSION_ALREADY_ACTIVE" -> "ese usuario ya está conectado"
+        "MALFORMED_REQUEST" -> "nombre de usuario no válido"
+        else -> reason
+    }
+
+    private fun revokeReason(reason: String) = when (reason) {
+        "TIMEOUT" -> "se ha acabado el tiempo"
+        "RELEASED" -> "lo has liberado"
+        "DISCONNECTED" -> "desconexión"
+        else -> reason
+    }
+
+    private fun commandError(reason: String) = when (reason) {
+        "INVALID_TOKEN" -> "ya no tienes el turno"
+        "MALFORMED_REQUEST" -> "orden mal escrita"
+        "UDP_TIMEOUT" -> "el dron no ha respondido"
+        "LOW_BATTERY" -> "batería por debajo del 15 %, no se puede despegar"
+        "error" -> "el dron la ha rechazado"
+        else -> reason
     }
 }
 
 private const val DEFAULT_HOST = "localhost"
 private const val DEFAULT_PORT = 9000
-private val FLIGHT_COMMANDS = setOf(
-    "takeoff",
-    "land",
-    "up 30",
-    "down 30",
-    "left 30",
-    "right 30",
-    "forward 50",
-    "back 50",
-    "cw 90",
-    "ccw 90"
-)
+private const val LOW_BATTERY = 20
+private val COMMAND_PATTERN = Regex("(takeoff|land|stop|(up|down|left|right|forward|back) \\d{2,3}|(cw|ccw) \\d{1,3})")
