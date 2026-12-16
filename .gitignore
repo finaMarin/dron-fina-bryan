@@ -1,1 +1,6 @@
 /keystore/*.jks
+/.gradle/
+/build/
+/.kotlin/
+/.idea/
+*.iml
