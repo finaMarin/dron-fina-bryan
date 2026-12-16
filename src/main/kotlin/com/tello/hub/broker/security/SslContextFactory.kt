@@ -103,8 +103,8 @@ class SslContextFactory(
         } catch (exception: GeneralSecurityException) {
             throw IllegalStateException("Could not initialize the TLS server context", exception)
         } finally {
-            storePassword.fill(0)
-            keyPassword?.fill(0)
+            storePassword.fill('\u0000')
+            keyPassword?.fill('\u0000')
         }
     }
 
@@ -136,7 +136,7 @@ class SslContextFactory(
         } catch (exception: GeneralSecurityException) {
             throw IllegalStateException("Could not initialize the TLS client context", exception)
         } finally {
-            password.fill(0)
+            password.fill('\u0000')
         }
     }
 
