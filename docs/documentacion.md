@@ -2,6 +2,7 @@
 **Documentación Técnica del Proyecto**
 
 * **Módulo:** 0490 – Programación de Servicios y Procesos
+* **Autores:** Fina Marín y Bryan Gandillo
 * **Tecnologías:** Kotlin (Coroutines), TCP/TLS (`SSLSocket`), UDP (`DatagramSocket`), HTTP (`HttpServer`), `ProcessBuilder`
 
 ---
@@ -46,9 +47,9 @@ flowchart LR
     SIM -->|"UDP :8890 (Telemetría)"| CORE
 ```
 
-### 1.2. Arquitectura de Corrutines y Concurrencia
+### 1.2. Arquitectura de Corrutinas y Concurrencia
 
-Dentro del proceso principal de la JVM, el Broker divide su ejecución en corrutines desacopladas sobre `Dispatchers.IO`:
+Dentro del proceso principal de la JVM, el Broker divide su ejecución en corrutinas desacopladas sobre `Dispatchers.IO`:
 
 ```mermaid
 flowchart TD
@@ -63,7 +64,7 @@ flowchart TD
     C_CLIENT <-->|"lock() / unlock()"| MUTEX["Mutex + Cola FIFO\n(Estado compartido)"]
     SF -->|"collect()"| C_CLIENT
 
-    MUTEX -->|"Al asignar turno"| WD["Corrutina Watchdog\n(Timeout 60s + Detección caída)"]
+    MUTEX -->|"Al asignar turno"| WD["Corrutina Watchdog\n(Timeout 60s)"]
     WD -->|"Si expira o cae"| LAND["Envía 'land' UDP :8889\ny revoca Token"]
 ```
 
@@ -73,150 +74,21 @@ flowchart TD
 
 Antes de implementar el servidor HTTP integrado (`com.sun.net.httpserver.HttpServer`), se definió el contrato formal de la API REST en formato OpenAPI 3.0.3 (`docs/openapi.yaml`) para supervisar el estado del sistema sin cifrado TLS en el puerto `8080`.
 
-```yaml
-openapi: 3.0.3
-info:
-  title: Tello Mission Control Hub API
-  version: 1.0.0
-  description: API REST de supervisión para consultar la cola FIFO, el historial de órdenes y la telemetría del dron DJI Tello.
-servers:
-  - url: http://localhost:8080
-    description: Servidor HTTP integrado en el Broker (HTTP plano)
+Los tres endpoints son `GET`, devuelven `application/json` y responden `404` si la ruta no existe y `405` si el método no es `GET`.
 
-paths:
-  /api/v1/queue:
-    get:
-      summary: Estado actual de la cola de turnos
-      description: Retorna el piloto activo actual y el listado ordenado de usuarios esperando en la cola FIFO.
-      responses:
-        '200':
-          description: Estado de la cola obtenido correctamente
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/QueueStatus'
+| Endpoint | Esquema | Contenido |
+| :--- | :--- | :--- |
+| `GET /api/v1/queue` | `QueueStatus` | `activePilot` (`username`, `remainingSeconds`, o `null` si el dron está libre) y `waitingQueue`, la lista ordenada de usuarios en espera. |
+| `GET /api/v1/history` | `HistoryEntry[]` | Órdenes enviadas al dron en orden cronológico: `id`, `timestamp` (ISO-8601), `username` y `command`. |
+| `GET /api/v1/telemetry` | `TelemetryData` | Última trama recibida por UDP `8890`: `battery` (%), `altitude` (cm), `temperatures.low/high` (°C) y `speed.x/y/z` (cm/s). |
 
-  /api/v1/history:
-    get:
-      summary: Historial de órdenes ejecutadas
-      description: Registro cronológico de comandos enviados al dron, marcas de tiempo e identificadores.
-      responses:
-        '200':
-          description: Listado cronológico de órdenes
-          content:
-            application/json:
-              schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/HistoryEntry'
+Ejemplo de `GET /api/v1/queue` con un piloto activo y otro esperando:
 
-  /api/v1/telemetry:
-    get:
-      summary: Última telemetría del dron
-      description: Última captura de estado recibida por UDP 8890 (batería, altura, temperaturas y velocidad).
-      responses:
-        '200':
-          description: Datos de telemetría más recientes
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/TelemetryData'
-
-components:
-  schemas:
-    QueueStatus:
-      type: object
-      required:
-        - activePilot
-        - waitingQueue
-      properties:
-        activePilot:
-          type: object
-          nullable: true
-          description: Usuario que posee actualmente el token UUID de control (null si el dron está libre).
-          properties:
-            username:
-              type: string
-              example: "pilot1"
-            remainingSeconds:
-              type: integer
-              example: 42
-        waitingQueue:
-          type: array
-          description: Lista ordenada de usuarios en espera (FIFO).
-          items:
-            type: string
-          example: ["pilot2", "pilot3"]
-
-    HistoryEntry:
-      type: object
-      required:
-        - id
-        - timestamp
-        - username
-        - command
-      properties:
-        id:
-          type: integer
-          example: 1
-        timestamp:
-          type: string
-          format: date-time
-          example: "2026-12-04T15:20:00Z"
-        username:
-          type: string
-          example: "pilot1"
-        command:
-          type: string
-          example: "takeoff"
-
-    TelemetryData:
-      type: object
-      required:
-        - battery
-        - altitude
-        - temperatures
-        - speed
-      properties:
-        battery:
-          type: integer
-          description: Porcentaje de batería (%)
-          example: 85
-        altitude:
-          type: integer
-          description: Altura respecto al punto de despegue (cm)
-          example: 120
-        temperatures:
-          type: object
-          description: Temperaturas mínima y máxima registradas (°C)
-          required:
-            - low
-            - high
-          properties:
-            low:
-              type: integer
-              example: 41
-            high:
-              type: integer
-              example: 44
-        speed:
-          type: object
-          description: Velocidad en los ejes X, Y, Z (cm/s)
-          required:
-            - x
-            - y
-            - z
-          properties:
-            x:
-              type: integer
-              example: 0
-            y:
-              type: integer
-              example: 10
-            z:
-              type: integer
-              example: 0
+```json
+{"activePilot":{"username":"pilot1","remainingSeconds":42},"waitingQueue":["pilot2"]}
 ```
+
+La especificación completa, con los tipos y ejemplos de cada campo, está en [`docs/openapi.yaml`](openapi.yaml) y se puede abrir con cualquier editor Swagger.
 
 ---
 
@@ -236,14 +108,17 @@ La comunicación sobre `SSLSocket` utiliza mensajes UTF-8 delimitados por una l�
 | Broker → Cliente | `CMD_OK:<resp>` / `CMD_ERR:<motivo>` | Respuesta del dron (`ok`/`error`) o rechazo por token inválido/expirado. |
 | Cliente → Broker | `RELEASE;TOKEN:<uuid>` | Liberación voluntaria del turno antes de agotar los 60 segundos. |
 | Broker → Cliente | `RELEASE_OK` / `RELEASE_ERR:<motivo>` | Resultado de la solicitud de liberación. |
-| Broker → Cliente | `TURN_REVOKED:<motivo>` | Notifica la pérdida del control por expiración (`TIMEOUT`) o liberación (`RELEASED`). |
+| Broker → Cliente | `TURN_REVOKED:<motivo>` | Notifica la pérdida del control por expiración (`TIMEOUT`) o liberación (`RELEASED`). El cliente vuelve al final de la cola. |
 | Broker → Cliente | `TELEMETRY:<datos>` | Difusión continua de telemetría hacia todos los clientes autenticados. |
+| Broker → Cliente | `ERROR:UNKNOWN_MESSAGE` | El mensaje recibido no corresponde a ninguno del protocolo. |
 
 `TcpBrokerServer` crea una sesión por conexión. `ClientSession` usa las interfaces compartidas `TurnController` y `TelemetryProvider`; la cola, la validación del token, el envío UDP y el `SharedFlow` siguen siendo responsabilidad de los componentes comunes, no de la capa TCP.
 
 ### 3.2. Canales Dron / Simulador ↔ Broker (UDP)
 
-* **Puerto UDP `8889` (Control):** El Broker envía cadenas ASCII estándar del SDK de DJI Tello (`command`, `takeoff`, `land`, `forward 50`, etc.) a la IP `192.168.10.1` (Modo Real) o `127.0.0.1` (Modo Simulación) y espera confirmación (`ok` / `error`).
+* **Puerto UDP `8889` (Control):** El Broker envía cadenas ASCII estándar del SDK de DJI Tello (`command`, `takeoff`, `land`, `forward 50`, etc.) a la IP `192.168.10.1` (Modo Real) o `127.0.0.1` (Modo Simulación) y espera confirmación (`ok` / `error`). Como indica el SDK, las órdenes salen y las respuestas llegan por el mismo socket; un `Mutex` evita que dos órdenes se crucen y, antes de cada una, se descartan respuestas que llegaron tarde. `takeoff` y `land` esperan hasta 20 s y el resto 7 s; si no hay respuesta se devuelve `UDP_TIMEOUT`.
+* **Batería mínima:** el `takeoff` se rechaza con `LOW_BATTERY` si la última telemetría marca menos de un 15 %.
+* **Keepalive:** el Tello aterriza solo si pasa 15 s sin recibir ninguna orden. Si en 10 s no ha llegado ninguna, el Broker envía `battery?` para mantenerlo en el aire mientras el piloto decide.
 * **Puerto UDP `8890` (Telemetría):** El Broker mantiene un `DatagramSocket` escuchando paquetes de estado emitidos periódicamente por el dron con el formato `pitch:%d;roll:%d;yaw:%d;vgx:%d;vgy:%d;vgz:%d;templ:%d;temph:%d;tof:%d;h:%d;bat:%d;...`.
 
 ---
@@ -255,12 +130,14 @@ La comunicación sobre `SSLSocket` utiliza mensajes UTF-8 delimitados por una l�
 * **Prevención de procesos zombi y bloqueos:** `SimulatorManager` inicia el simulador mediante `ProcessBuilder` y drena `stdout` y `stderr` simultáneamente en hilos dedicados para evitar que se llenen los búferes del proceso hijo. Un `Runtime.getRuntime().addShutdownHook(...)` detiene el proceso, espera su finalización y fuerza su cierre si excede el tiempo límite.
 
 ### 4.2. Concurrencia y Sincronización (RA2)
-* **Exclusión mutua con `Mutex`:** La cola FIFO de clientes y la asignación del piloto activo son recursos compartidos consultados y modificados simultáneamente por las corrutines de sesión TCP, el *watchdog* y el servidor HTTP. El uso de `kotlinx.coroutines.sync.Mutex` garantiza operaciones atómicas (`mutex.withLock { ... }`) sin bloquear hilos del sistema operativo (a diferencia de `synchronized`).
-* **Difusión con `SharedFlow`:** Para enviar la telemetría recibida en UDP `8890` a múltiples clientes conectados sin que un cliente lento bloquee la recepción de paquetes, se emplea un `MutableSharedFlow` con `extraBufferCapacity = 1` y `BufferOverflow.DROP_OLDEST`. Cada cliente observa este flujo de manera independiente.
-* **Watchdog de seguridad:** Al conceder un turno se lanza una corrutina supervisora con `delay(60_000L)`. Si el tiempo expira sin que el piloto libere el turno, o si la lectura TCP del piloto devuelve `null` / lanza `IOException` (desconexión abrupta), el *watchdog* revoca el token UUID, envía automáticamente la orden de emergencia `land` al dron y promueve al siguiente cliente de la cola.
+* **Exclusión mutua con `Mutex`:** La cola FIFO de clientes y la asignación del piloto activo son recursos compartidos consultados y modificados simultáneamente por las corrutinas de sesión TCP, el *watchdog* y el servidor HTTP. El uso de `kotlinx.coroutines.sync.Mutex` garantiza operaciones atómicas (`mutex.withLock { ... }`) sin bloquear hilos del sistema operativo (a diferencia de `synchronized`).
+* **Difusión con `SharedFlow`:** Para enviar la telemetría recibida en UDP `8890` a múltiples clientes conectados sin que un cliente lento bloquee la recepción de paquetes, se emplea un `MutableSharedFlow` con `replay = 1`, `extraBufferCapacity = 64` y `BufferOverflow.DROP_OLDEST`: `emit` nunca se queda bloqueado y un cliente recién conectado recibe la última trama al momento. Cada cliente observa este flujo de manera independiente.
+* **Watchdog de seguridad:** Al conceder un turno se lanza una corrutina con `delay(60_000L)`. Si el tiempo expira sin que el piloto libere el turno, `TurnManager` revoca el token UUID, envía `land` al dron y promueve al siguiente cliente de la cola; el piloto que ha perdido el turno vuelve al final. Si la lectura TCP del piloto devuelve `null` o lanza `IOException` (desconexión abrupta) se hace lo mismo, pero el cliente sale de la cola.
+* **Orden de los avisos:** cada piloto tiene un `Channel` propio donde se encolan sus avisos (`QUEUE_POS`, `TURN_GRANTED`, `TURN_REVOKED`) mientras se tiene el `Mutex`. Una corrutina por piloto los entrega en ese mismo orden, así un `QUEUE_POS` antiguo no puede llegar después de un `TURN_GRANTED` y dejar al cliente sin token.
+* **Órdenes y revocación:** `executeCommand` mantiene el `Mutex` mientras espera la respuesta del dron. Así ninguna orden puede llegar al dron después de que el turno haya caducado, a cambio de que la cola espere a que termine el movimiento en curso.
 
 ### 4.3. Seguridad y Control de Acceso (RA5)
-* **Almacenamiento de credenciales:** `PasswordHasher` genera un salt aleatorio de 16 bytes por cuenta y calcula `SHA-256(salt || UTF-8(password))`. El fichero local `config/users.db` usa `username:saltHex:hashSha256Hex`; no contiene contraseñas en claro ni cuentas predefinidas. La validación decodifica el formato y compara el resumen con `MessageDigest.isEqual`.
+* **Almacenamiento de credenciales:** `PasswordHasher` genera un salt aleatorio de 16 bytes por cuenta y calcula `SHA-256(salt || UTF-8(password))`. El fichero local `config/users.db` usa `username:saltHex:hashSha256Hex`; no contiene contraseñas en claro. Se entregan tres cuentas de desarrollo (`pilot1`, `pilot2` y `pilot3`) que hay que cambiar antes de usar un dron real. La validación decodifica el formato y compara el resumen con `MessageDigest.isEqual`.
 * **Limitación del hash:** SHA-256 con salt cumple el requisito académico, pero no es una función de derivación de contraseñas: permite probar muchas contraseñas por segundo. Un sistema real debe emplear Argon2id, bcrypt o PBKDF2 con parámetros de coste adecuados.
 * **Cifrado en tránsito (`SSLServerSocket` / `SSLSocket`):** `SslContextFactory` carga `keystore/broker.jks` con `KeyStore`, inicializa `KeyManagerFactory` y crea contextos TLS con protocolos 1.2/1.3. El socket cliente valida la cadena de certificados y el nombre del host; no se usa un `TrustManager` que acepte cualquier certificado.
 * **Secretos de TLS:** La ruta y las contraseñas se configuran mediante `TELLO_KEYSTORE_PATH`, `TELLO_KEYSTORE_PASSWORD`, `TELLO_KEY_PASSWORD` y, si se usa un almacén de confianza separado, `TELLO_TRUSTSTORE_PATH` / `TELLO_TRUSTSTORE_PASSWORD`. El keystore privado está excluido de Git.
@@ -271,19 +148,29 @@ La comunicación sobre `SSLSocket` utiliza mensajes UTF-8 delimitados por una l�
 ## 5. Manual de Instalación y Pruebas
 
 ### 5.1. Requisitos Previos
-* **JDK 17 o superior** instalado y configurado en el `PATH`.
-* **Gradle** (incluido mediante el wrapper `./gradlew` en el repositorio).
+Lista de dependencias del proyecto. Se declaran en `build.gradle.kts`, `settings.gradle.kts` y `gradle/wrapper/gradle-wrapper.properties`; Gradle descarga las librerías de Maven Central la primera vez, así que hace falta conexión a internet al compilar.
+
+| Dependencia | Versión | Uso |
+| :--- | :--- | :--- |
+| JDK | 17 o superior | Ejecutar Gradle. El código se compila con la *toolchain* de Java 17. |
+| Gradle | 9.8.2 | Compilación y tareas. Va incluido con el wrapper (`./gradlew` / `gradlew.bat`), no hay que instalarlo. |
+| Kotlin (plugin `org.jetbrains.kotlin.jvm`) | 2.4.21 | Compilador y librería estándar. |
+| `org.jetbrains.kotlinx:kotlinx-coroutines-core` | 1.11.0 | Corrutinas, `Mutex`, `SharedFlow` y `Channel`. |
+| `org.jetbrains.kotlin:kotlin-test` (JUnit 5) | 2.4.21 | Solo para los tests. |
+| `org.gradle.toolchains.foojay-resolver-convention` | 1.0.0 | Descarga la toolchain de Java si no está instalada. |
+
+El resto de clases usadas (`SSLServerSocket`, `SSLSocket`, `DatagramSocket`, `HttpServer`, `ProcessBuilder`, `MessageDigest`, `KeyStore`) vienen con el propio JDK. Para generar el certificado se usa `keytool`, que también viene con el JDK.
 
 ### 5.2. Preparación del Entorno (Certificado TLS y Usuarios)
 
 1. **Clonar el repositorio:**
    ```bash
    git clone <URL_DEL_REPOSITORIO>
-   cd tello-mission-control-hub
+   cd dron-fina-bryan
    ```
 
 2. **Generar el certificado autofirmado para TLS (JDK 17 o posterior):**
-   Provisiona `TELLO_KEYSTORE_PASSWORD` y `TELLO_KEY_PASSWORD` en el entorno de la sesión mediante el gestor de secretos local; no escribas sus valores en el comando, el repositorio ni el historial del shell. En PowerShell, crea el directorio y ejecuta:
+   Define `TELLO_KEYSTORE_PASSWORD` y `TELLO_KEY_PASSWORD` como variables de entorno de la sesión; no escribas sus valores en el comando ni en el repositorio. En PowerShell, crea el directorio y ejecuta:
    ```powershell
    New-Item -ItemType Directory -Force keystore | Out-Null
    keytool -genkeypair `
@@ -296,7 +183,7 @@ La comunicación sobre `SSLSocket` utiliza mensajes UTF-8 delimitados por una l�
      -dname "CN=localhost, OU=DAM, O=Tello Mission Control Hub, C=ES" `
      -ext "SAN=dns:localhost,ip:127.0.0.1"
    ```
-   El alias `tello-broker` guarda una clave RSA de 3072 bits en un almacén JKS con validez de un año. El SAN permite conexiones verificadas a `localhost` y `127.0.0.1`; añade los nombres/IP reales del Broker si los clientes usan otros. Para un cliente remoto, importa el certificado público del Broker en su truststore: no desactives la validación TLS. `SslContextFactory` lee el JKS y las variables de entorno al arrancar. El binario `broker.jks` no se incluye en el repositorio y no se ha generado en este cambio.
+   El alias `tello-broker` guarda una clave RSA de 3072 bits en un almacén JKS con validez de un año. El SAN permite conexiones verificadas a `localhost` y `127.0.0.1`; añade los nombres/IP reales del Broker si los clientes usan otros. Para un cliente remoto, importa el certificado público del Broker en su truststore: no desactives la validación TLS. `SslContextFactory` lee el JKS y las variables de entorno al arrancar. El fichero `broker.jks` no se incluye en el repositorio.
 
    Para crear un truststore de cliente sin compartir la clave privada del Broker, exporta e importa únicamente el certificado público:
    ```powershell
@@ -312,20 +199,28 @@ La comunicación sobre `SSLSocket` utiliza mensajes UTF-8 delimitados por una l�
    Configura `TELLO_TRUSTSTORE_PATH=keystore\client-truststore.jks` y la contraseña de ese almacén en `TELLO_TRUSTSTORE_PASSWORD` para los clientes. `SslContextFactory` usa un contexto cliente separado, sin cargar ni presentar la clave privada del Broker.
 
 3. **Configurar usuarios de prueba:**
-   `config/users.db` se entrega sin cuentas iniciales para no inventar ni distribuir contraseñas. Para dar de alta a un usuario de forma local, pasa su `CharArray` a `PasswordHasher.hashPassword`; guarda únicamente una línea con el nombre, `saltHex` y `hashHex` devueltos. No registres el valor de la contraseña. Antes de ejecutar pruebas de autenticación, crea cuentas locales con credenciales acordadas por el equipo.
+   `config/users.db` incluye las cuentas de desarrollo `pilot1`, `pilot2` y `pilot3`, todas con la contraseña `tello123`; sirven solo para pruebas. Para crear otra, ejecuta la tarea `createUser`, que pide la contraseña y añade la línea `usuario:saltHex:hashHex` al fichero:
+   ```bash
+   ./gradlew createUser -Pusername=pilot4
+   ```
 
 ### 5.3. Ejecución del Sistema
 
-1. **Arrancar el Servidor Broker:**
+1. **Arrancar el Servidor Broker** (con `TELLO_KEYSTORE_PASSWORD` y `TELLO_KEY_PASSWORD` definidas en la sesión):
    ```bash
    ./gradlew runBroker
    ```
+   El TLS escucha en `9000` y la API REST en `8080`. Al pararlo con `Ctrl+C` envía `land` al dron y cierra el simulador.
    *Si no hay un Tello físico conectado a `192.168.10.1`, `HardwareDetector` devuelve el modo simulación y el Broker puede iniciar `TelloSimulator` mediante `SimulatorManager`. El simulador Kotlin escucha UDP `8889` y envía telemetría a UDP `8890`.*
 
 2. **Arrancar Clientes (en terminales separadas):**
    ```bash
    ./gradlew runClient
+   ./gradlew runClient --args="192.168.1.20 9000"
    ```
+   El cliente valida el certificado con el truststore de `TELLO_TRUSTSTORE_PATH`; si no está definido, usa el keystore del Broker (solo para pruebas en el mismo equipo). Órdenes disponibles: `takeoff`, `land`, `stop`, `up/down/left/right/forward/back <20-500>`, `cw/ccw <1-360>`, `estado` (telemetría), `liberar` y `salir`.
+
+3. **Simulador por separado** (opcional, para probar sin el Broker): `./gradlew runSimulator`.
 
 ### 5.4. Plan de Pruebas de Verificación
 
@@ -333,6 +228,7 @@ La comunicación sobre `SSLSocket` utiliza mensajes UTF-8 delimitados por una l�
 | :--- | :--- | :--- |
 | **1. Auto-detección y Procesos (RA1)** | Arrancar el Broker sin dron físico y detenerlo con `Ctrl+C`. | Arranca el simulador hijo mostrando su `stdout` y al cerrar ejecuta el *shutdown hook* sin dejar procesos zombi. |
 | **2. Cola FIFO y Concurrencia (RA2)** | Conectar `pilot1` y `pilot2` simultáneamente. | `pilot1` recibe `TURN_GRANTED` con su UUID; `pilot2` queda en estado Observador (`QUEUE_POS:1`) recibiendo telemetría. |
-| **3. Seguridad y Token UUID (RA5)** | Intentar enviar `COMMAND:takeoff;TOKEN:falso` desde `pilot2` o con token erróneo. | El Broker rechaza la orden con `CMD_ERR:INVALID_TOKEN` y el dron no ejecuta el movimiento. |
-| **4. Watchdog y Timeout (RA2)** | Dejar que `pilot1` agote los 60 segundos sin liberar turno (o cerrar su terminal de golpe). | El Broker revoca el token, envía `land` si estaba volando y cede el control automáticamente a `pilot2`. |
+| **3. Seguridad y Token UUID (RA5)** | Enviar `COMMAND:takeoff;TOKEN:<uuid que no es el del turno>` desde `pilot2`. | El Broker rechaza la orden con `CMD_ERR:INVALID_TOKEN` y el dron no ejecuta el movimiento. Un token que no tenga formato UUID se rechaza con `CMD_ERR:MALFORMED_REQUEST`. |
+| **4. Watchdog y Timeout (RA2)** | Dejar que `pilot1` agote los 60 segundos sin liberar turno (o cerrar su terminal de golpe). | El Broker revoca el token, envía `land` y cede el control automáticamente a `pilot2`. Si fue por tiempo, `pilot1` vuelve a la cola con `QUEUE_POS:1`. |
 | **5. API REST OpenAPI (RA4)** | Ejecutar `curl http://localhost:8080/api/v1/queue`, `/history` y `/telemetry`. | Devuelve respuestas HTTP `200 OK` en formato JSON fieles al contrato `openapi.yaml`. |
+| **6. Tests automáticos** | Ejecutar `./gradlew test`. | Pasan las pruebas de la cola FIFO, el token, el watchdog (con turnos de 1 s), el orden de los avisos, el gateway UDP contra un Tello falso (órdenes, timeout, batería baja y telemetría), el parseo de tramas y el hash de contraseñas. |
