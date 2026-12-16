@@ -4,7 +4,7 @@ import com.tello.hub.shared.CommandResult
 import com.tello.hub.shared.DroneGateway
 import com.tello.hub.shared.TelemetryData
 import com.tello.hub.shared.TelemetryProvider
-import com.tello.hub.shared.parseFields
+import com.tello.hub.shared.parseTelemetryData
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -84,7 +84,7 @@ class UdpDroneGateway(
                     val packet = DatagramPacket(buffer, buffer.size)
                     socket.receive(packet)
                     val frame = String(packet.data, 0, packet.length, StandardCharsets.US_ASCII).trim()
-                    telemetryProvider.publish(frame.toTelemetryData())
+                    telemetryProvider.publish(parseTelemetryData(frame))
                 }
             } catch (exception: SocketException) {
                 if (isActive) throw exception
@@ -145,22 +145,6 @@ class UdpDroneGateway(
         } catch (_: SocketTimeoutException) {
             // no queda nada pendiente
         }
-    }
-
-    private fun String.toTelemetryData(): TelemetryData {
-        val values = parseFields(this)
-        fun value(key: String): Int = values[key]?.toIntOrNull() ?: 0
-
-        return TelemetryData(
-            battery = value("bat"),
-            altitude = value("h"),
-            tempLow = value("templ"),
-            tempHigh = value("temph"),
-            speedX = value("vgx"),
-            speedY = value("vgy"),
-            speedZ = value("vgz"),
-            rawFrame = this
-        )
     }
 
     private fun timeoutFor(command: String): Int = when (command.substringBefore(' ')) {
