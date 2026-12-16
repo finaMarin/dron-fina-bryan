@@ -4,3 +4,5 @@
 /.kotlin/
 /.idea/
 *.iml
+/keystore/*.cer
+/keystore/entorno.ps1

@@ -34,6 +34,14 @@ El resto (`SSLServerSocket`, `DatagramSocket`, `HttpServer`, `ProcessBuilder`, `
 
 En Windows, `gradlew.bat` en lugar de `./gradlew`.
 
+### Atajo en Windows
+
+La carpeta `scripts/` trae lanzadores que no necesitan tocar la política de ejecución de PowerShell:
+
+1. `scripts\preparar.bat` genera el certificado TLS y el truststore en `keystore/` con una contraseña aleatoria (se guarda en `keystore\entorno.ps1`, que no se sube). Los otros dos lo ejecutan solos si falta.
+2. `scripts\broker.bat` arranca el broker. Si el PC está en la red Wi-Fi del Tello lo detecta; si no, usa el simulador.
+3. `scripts\cliente.bat` abre el cliente de consola (`pilot1` / `tello123`).
+
 | Tarea | Qué hace |
 | --- | --- |
 | `runBroker` | Broker: TLS en el puerto 9000, REST en 8080, UDP 8889/8890 con el dron |
