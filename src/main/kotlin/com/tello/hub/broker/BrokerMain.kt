@@ -16,13 +16,21 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.logging.Logger
 
 fun main() = runBlocking {
     val logger = Logger.getLogger("com.tello.hub.broker")
     val shutdownSignal = CompletableDeferred<Unit>()
+    val cleanedUp = CountDownLatch(1)
+    // El hook espera a que main termine de limpiar; si no, la JVM acabaría antes.
     val shutdownHook = Thread(
-        { shutdownSignal.complete(Unit) },
+        {
+            shutdownSignal.complete(Unit)
+            cleanedUp.await(CLEANUP_WAIT_SECONDS, TimeUnit.SECONDS)
+        },
         "tello-broker-shutdown"
     )
     val brokerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -65,6 +73,8 @@ fun main() = runBlocking {
     } finally {
         try {
             tcpServer?.stop()
+            // Si se cierra el broker con el dron en el aire, que baje.
+            gateway?.let { withTimeoutOrNull(LAND_ON_SHUTDOWN_MILLIS) { it.sendCommand("land") } }
         } finally {
             try {
                 restServer?.stop()
@@ -80,6 +90,8 @@ fun main() = runBlocking {
                             Runtime.getRuntime().removeShutdownHook(shutdownHook)
                         } catch (_: IllegalStateException) {
                             // The JVM is already running shutdown hooks.
+                        } finally {
+                            cleanedUp.countDown()
                         }
                     }
                 }
@@ -94,3 +106,6 @@ private fun configuredPort(name: String, default: Int): Int {
     require(port != null && port in 1..65535) { "$name must be a valid TCP port" }
     return port
 }
+
+private const val LAND_ON_SHUTDOWN_MILLIS = 3_000L
+private const val CLEANUP_WAIT_SECONDS = 10L
