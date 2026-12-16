@@ -27,6 +27,7 @@ class TurnManager(
 ) : TurnController {
     private val logger = Logger.getLogger(TurnManager::class.java.name)
     private val mutex = Mutex()
+    private val commandMutex = Mutex()
     private val waitingQueue = ArrayDeque<Pilot>()
     private val history = mutableListOf<HistoryEntry>()
     private val watchdog = Watchdog(scope, turnSeconds)
@@ -56,37 +57,50 @@ class TurnManager(
         username: String,
         token: String,
         command: String
-    ): CommandResult = mutex.withLock {
-        // El mutex se mantiene durante el envío para que ninguna orden llegue
-        // al dron después de que el turno haya sido revocado.
-        val turn = activeTurn
-        if (turn == null || turn.pilot.username != username || turn.token != token) {
+    ): CommandResult = commandMutex.withLock {
+        val turnIsActive = mutex.withLock {
+            activeTurn?.let { it.pilot.username == username && it.token == token } == true
+        }
+        if (!turnIsActive) {
             return@withLock CommandResult(false, "No active turn for this username and token")
         }
 
         val result = droneGateway.sendCommand(command)
-        history.add(HistoryEntry(nextHistoryId++, Instant.now().toString(), username, command))
+        mutex.withLock {
+            history.add(HistoryEntry(nextHistoryId++, Instant.now().toString(), username, command))
+        }
         result
     }
 
-    override suspend fun releaseTurn(username: String, token: String): Boolean = mutex.withLock {
-        val turn = activeTurn
-        if (turn == null || turn.pilot.username != username || turn.token != token) {
-            return@withLock false
+    override suspend fun releaseTurn(username: String, token: String): Boolean =
+        commandMutex.withLock {
+            mutex.withLock {
+                val turn = activeTurn
+                if (turn == null || turn.pilot.username != username || turn.token != token) {
+                    return@withLock false
+                }
+                endTurnLocked("RELEASED", requeue = true)
+                true
+            }
         }
-        endTurnLocked("RELEASED", land = false, requeue = true)
-        true
-    }
 
-    override suspend fun onClientDisconnected(username: String) = mutex.withLock {
-        waitingQueue.filter { it.username == username }.forEach { pilot ->
-            pilot.close()
-            waitingQueue.remove(pilot)
+    override suspend fun onClientDisconnected(username: String) = commandMutex.withLock {
+        val activeClientDisconnected = mutex.withLock {
+            waitingQueue.filter { it.username == username }.forEach { pilot ->
+                pilot.close()
+                waitingQueue.remove(pilot)
+            }
+            activeTurn?.pilot?.username == username
         }
-        if (activeTurn?.pilot?.username == username) {
-            endTurnLocked("DISCONNECTED", land = true, requeue = false)
+        if (activeClientDisconnected) {
+            landSafely("DISCONNECTED")
+            mutex.withLock {
+                if (activeTurn?.pilot?.username == username) {
+                    endTurnLocked("DISCONNECTED", requeue = false)
+                }
+            }
         } else {
-            notifyPositionsLocked()
+            mutex.withLock { notifyPositionsLocked() }
         }
     }
 
@@ -99,9 +113,15 @@ class TurnManager(
 
     override suspend fun getHistory(): List<HistoryEntry> = mutex.withLock { history.toList() }
 
-    private suspend fun onTurnExpired(token: String) = mutex.withLock {
-        if (activeTurn?.token == token) {
-            endTurnLocked("TIMEOUT", land = true, requeue = true)
+    private suspend fun onTurnExpired(token: String) = commandMutex.withLock {
+        val turnExpired = mutex.withLock { activeTurn?.token == token }
+        if (!turnExpired) return@withLock
+
+        landSafely("TIMEOUT")
+        mutex.withLock {
+            if (activeTurn?.token == token) {
+                endTurnLocked("TIMEOUT", requeue = true)
+            }
         }
     }
 
@@ -116,14 +136,10 @@ class TurnManager(
      * Cierra el turno actual y se lo pasa al primero de la cola. Si el piloto
      * sigue conectado vuelve al final de la cola para poder pilotar otra vez.
      */
-    private suspend fun endTurnLocked(reason: String, land: Boolean, requeue: Boolean) {
+    private fun endTurnLocked(reason: String, requeue: Boolean) {
         val turn = activeTurn ?: return
         activeTurn = null
         watchdog.stop()
-
-        if (land) {
-            landSafely(reason)
-        }
 
         turn.pilot.notify { onTurnRevoked(reason) }
         if (requeue) {
