@@ -139,10 +139,21 @@ private class TelloClient(private val socket: SSLSocket) {
                     notice("Has perdido el turno: ${revokeReason(line.substringAfter(':'))}.")
                 }
                 line.startsWith("CMD_OK:") -> notice("Dron: ${line.substringAfter(':')}")
-                line.startsWith("CMD_ERR:") -> notice("La orden ha fallado: ${commandError(line.substringAfter(':'))}")
-                line == "RELEASE_OK" -> Unit
-                line.startsWith("RELEASE_ERR:") -> notice("No se ha podido liberar el turno.")
-                line.startsWith("ERROR:") -> notice("El servidor no ha entendido el mensaje.")
+                line.startsWith("CMD_ERR:") -> {
+                    val reason = line.substringAfter(':')
+                    if (reason == "INVALID_TOKEN") token.set(null)
+                    notice("La orden ha fallado: ${commandError(reason)}")
+                }
+                line == "RELEASE_OK" -> {
+                    token.set(null)
+                    notice("Turno liberado.")
+                }
+                line.startsWith("RELEASE_ERR:") -> {
+                    val reason = line.substringAfter(':')
+                    if (reason == "INVALID_TOKEN") token.set(null)
+                    notice("No se ha podido liberar el turno: $reason")
+                }
+                line.startsWith("ERROR:") -> notice("Error del servidor: ${line.substringAfter(':')}")
                 else -> notice("Servidor: $line")
             }
         }
