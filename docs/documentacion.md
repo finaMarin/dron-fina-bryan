@@ -21,7 +21,7 @@ flowchart LR
     end
 
     subgraph Broker ["Servidor Central Broker (JVM - Kotlin)"]
-        TCP["SSLServerSocket\n(TCP/TLS :8443)"]
+        TCP["SSLServerSocket\n(TCP/TLS :9000)"]
         HTTP["HttpServer\n(HTTP :8080)"]
         CORE["Gestor de Cola FIFO\n(Mutex + Watchdog + SharedFlow)"]
         PROC["Auto-detección &\nProcessBuilder"]
@@ -54,7 +54,7 @@ Dentro del proceso principal de la JVM, el Broker divide su ejecución en corrut
 flowchart TD
     MAIN["Main CoroutineScope"]
     MAIN --> C_UDP_IN["Corrutina Receptor UDP :8890\n(Escucha continua de telemetría)"]
-    MAIN --> C_TCP["Corrutina Aceptador SSLServerSocket :8443"]
+    MAIN --> C_TCP["Corrutina Aceptador SSLServerSocket :9000"]
     MAIN --> C_HTTP["HttpServer Executor\n(Consultas REST GET)"]
 
     C_UDP_IN -->|"emit(trama)"| SF["MutableSharedFlow<Telemetry>\n(Difusión sin bloqueos)"]
@@ -222,9 +222,9 @@ components:
 
 ## 3. Especificación del Protocolo de Comunicación
 
-### 3.1. Canal Seguro Cliente ↔ Broker (TCP/TLS - Puerto `8443`)
+### 3.1. Canal Seguro Cliente ↔ Broker (TCP/TLS - Puerto `9000`)
 
-La comunicación sobre `SSLSocket` utiliza tramas de texto plano delimitadas por salto de línea (`\n`), estructuradas mediante pares `CLAVE:VALOR` separados por punto y coma (`;`).
+La comunicación sobre `SSLSocket` utiliza mensajes UTF-8 delimitados por una línea (`\n`). El primer mensaje del cliente debe ser `AUTH:user=<usuario>;pass=<clave>`. Tras autenticarlo, el servidor lo registra automáticamente con `TurnController.enqueueClient`; no hay un mensaje `REQUEST_TURN` en el cliente actual. Las contraseñas y tokens solo viajan dentro de TLS.
 
 | Dirección | Mensaje | Descripción |
 | :--- | :--- | :--- |
@@ -235,8 +235,11 @@ La comunicación sobre `SSLSocket` utiliza tramas de texto plano delimitadas por
 | Cliente → Broker | `COMMAND:<orden>;TOKEN:<uuid>` | Envía una instrucción de vuelo (ej. `takeoff`, `up 30`, `land`). |
 | Broker → Cliente | `CMD_OK:<resp>` / `CMD_ERR:<motivo>` | Respuesta del dron (`ok`/`error`) o rechazo por token inválido/expirado. |
 | Cliente → Broker | `RELEASE;TOKEN:<uuid>` | Liberación voluntaria del turno antes de agotar los 60 segundos. |
+| Broker → Cliente | `RELEASE_OK` / `RELEASE_ERR:<motivo>` | Resultado de la solicitud de liberación. |
 | Broker → Cliente | `TURN_REVOKED:<motivo>` | Notifica la pérdida del control por expiración (`TIMEOUT`) o liberación (`RELEASED`). |
 | Broker → Cliente | `TELEMETRY:<datos>` | Difusión continua de telemetría hacia todos los clientes autenticados. |
+
+`TcpBrokerServer` crea una sesión por conexión. `ClientSession` usa las interfaces compartidas `TurnController` y `TelemetryProvider`; la cola, la validación del token, el envío UDP y el `SharedFlow` siguen siendo responsabilidad de los componentes comunes, no de la capa TCP.
 
 ### 3.2. Canales Dron / Simulador ↔ Broker (UDP)
 
