@@ -1,0 +1,6 @@
+# Local development accounts. Change these passwords before using a real drone.
+# One record per user: username:saltHex:hashSha256Hex
+# Generate each salt/hash with PasswordHasher and add the resulting line locally.
+pilot1:3b576f4655375561ba148df20bb8f38c:607b4b55a78b91cdec55a1a7fcff6f48685f8d2b39bac5574c81f89b47651493
+pilot2:7acb31c0740185d394192f05a3e02b68:1b746e5eb28c44a6e111049c39a78478a930f299b8075c0bb08b2ff8047d9d67
+pilot3:5a5739f1733b45f444a08b10d0297c81:4e3ec8a739ac340ff63a0a5ed5abe74a1d91842ad90725e0de4d298adaf34a95

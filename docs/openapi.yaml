@@ -135,7 +135,7 @@ components:
               type: integer
               example: 0
             y:
-              integer
+              type: integer
               example: 10
             z:
               type: integer
